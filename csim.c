@@ -58,8 +58,49 @@ static void usage(const char *prog)
  */
 static void access_cache(uint64_t addr)
 {
-    (void)addr;
-    (void)tick;
+    uint64_t set, tag;
+    line_t *lines, *slot;
+    int i, evict;
+
+    /* s == 0 leaves no set index bits to extract. */
+    set = s == 0 ? 0 : (addr >> b) & (((uint64_t)1 << s) - 1);
+    /* The tag is empty when s + b == 64; shifting by 64 is undefined. */
+    tag = s + b == 64 ? 0 : addr >> (s + b);
+    lines = &cache[(size_t)set * E];
+
+    /* Hit: refresh the LRU stamp of the matching line. */
+    for (i = 0; i < E; i++) {
+        if (lines[i].valid && lines[i].tag == tag) {
+            hits++;
+            lines[i].last_used = ++tick;
+            if (verbose)
+                printf(" hit");
+            return;
+        }
+    }
+
+    /* Miss: fill the first invalid line, or evict the least recently used. */
+    misses++;
+    slot = NULL;
+    for (i = 0; i < E; i++) {
+        if (!lines[i].valid) {
+            slot = &lines[i];
+            break;
+        }
+    }
+    evict = slot == NULL;
+    if (evict) {
+        evictions++;
+        slot = &lines[0];
+        for (i = 1; i < E; i++)
+            if (lines[i].last_used < slot->last_used)
+                slot = &lines[i];
+    }
+    slot->valid = 1;
+    slot->tag = tag;
+    slot->last_used = ++tick;
+    if (verbose)
+        printf(evict ? " miss eviction" : " miss");
 }
 
 /* replay - run every data access in the trace through the cache */

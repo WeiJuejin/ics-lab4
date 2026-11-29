@@ -1,0 +1,337 @@
+diff --git a/csim.c b/csim.c
+index ed44472..78b1347 100644
+--- a/csim.c
++++ b/csim.c
+@@ -58,8 +58,49 @@ static void usage(const char *prog)
+  */
+ static void access_cache(uint64_t addr)
+ {
+-    (void)addr;
+-    (void)tick;
++    uint64_t set, tag;
++    line_t *lines, *slot;
++    int i, evict;
++
++    /* s == 0 leaves no set index bits to extract. */
++    set = s == 0 ? 0 : (addr >> b) & (((uint64_t)1 << s) - 1);
++    /* The tag is empty when s + b == 64; shifting by 64 is undefined. */
++    tag = s + b == 64 ? 0 : addr >> (s + b);
++    lines = &cache[(size_t)set * E];
++
++    /* Hit: refresh the LRU stamp of the matching line. */
++    for (i = 0; i < E; i++) {
++        if (lines[i].valid && lines[i].tag == tag) {
++            hits++;
++            lines[i].last_used = ++tick;
++            if (verbose)
++                printf(" hit");
++            return;
++        }
++    }
++
++    /* Miss: fill the first invalid line, or evict the least recently used. */
++    misses++;
++    slot = NULL;
++    for (i = 0; i < E; i++) {
++        if (!lines[i].valid) {
++            slot = &lines[i];
++            break;
++        }
++    }
++    evict = slot == NULL;
++    if (evict) {
++        evictions++;
++        slot = &lines[0];
++        for (i = 1; i < E; i++)
++            if (lines[i].last_used < slot->last_used)
++                slot = &lines[i];
++    }
++    slot->valid = 1;
++    slot->tag = tag;
++    slot->last_used = ++tick;
++    if (verbose)
++        printf(evict ? " miss eviction" : " miss");
+ }
+ 
+ /* replay - run every data access in the trace through the cache */
+diff --git a/mul.c b/mul.c
+index 27982eb..7213940 100644
+--- a/mul.c
++++ b/mul.c
+@@ -22,6 +22,36 @@ int is_mul(int M, int N, int A[N][M], int B[M][N], int C[N][N]);
+ char mul_submit_desc[] = "Multiply submission";
+ void mul_submit(int M, int N, int A[N][M], int B[M][N], int C[N][N])
+ {
++    /* Loop variables only. */
++    int i, j, k, r, c, t;
++    /* The only other locals: 16 ints. */
++    int v[16];
++
++    /* k is the outer loop: the lines of B[k..k+7][j..j+7] are then reused by
++       the row bands i while they are still cached. */
++    for (k = 0; k < M; k += 8) {
++        for (i = 0; i < N; i += 8) {
++            for (j = 0; j < N; j += 8) {
++                /* Add one 8x8x8 piece C[i+r][j+c] += sum_t A[i+r][k+t] * B[k+t][j+c]
++                   to the block, one row r at a time. v[0..7] accumulate the row
++                   over the 8 values of A held in v[8..15]; B is read in place. */
++                for (r = 0; r < 8 && i + r < N; r++) {
++                    for (c = 0; c < 8 && j + c < N; c++)
++                        v[c] = 0;
++                    for (t = 0; t < 8 && k + t < M; t++)
++                        v[8 + t] = A[i + r][k + t];
++                    for (c = 0; c < 8 && j + c < N; c++)
++                        for (t = 0; t < 8 && k + t < M; t++)
++                            v[c] += v[8 + t] * B[k + t][j + c];
++                    /* Add the row to C, which held garbage before the first piece. */
++                    for (c = 0; c < 8 && j + c < N; c++)
++                        v[8 + c] = k == 0 ? 0 : C[i + r][j + c];
++                    for (c = 0; c < 8 && j + c < N; c++)
++                        C[i + r][j + c] = v[c] + v[8 + c];
++                }
++            }
++        }
++    }
+ }
+ 
+ /*
+diff --git a/solver.c b/solver.c
+index 7026a7a..a0cad20 100644
+--- a/solver.c
++++ b/solver.c
+@@ -2,18 +2,111 @@
+  * solver.c - Starter for Cache Lab Bonus.
+  * solve() is called once per mystery cache. See solver.h and README.md.
+  */
++#include <stdio.h>
+ #include "solver.h"
+ 
++/* Block-number stride that always lands in set 0: a set index is the block
++   number mod 2^s with s <= 9, and 512 = 2^9 is a multiple of every 2^s. */
++#define STRIDE 512u
++
+ void solve(void)
+ {
+-    int b = 0;
++    int b, s, e, cap, k, i, j, hits, wa, policy, trials, misses;
+ 
+-    /* Load block 0. The first power-of-two offset that misses is its size. */
++    /* Block size: offsets 1, 2, 4, ... stay inside block 0 until the offset
++       reaches 2^b, so the first power-of-two offset that misses is b. */
+     cache_flush();
+     cache_load(0);
++    b = 0;
+     while (b < 31 && cache_load(1u << b))
+         b++;
+ 
+-    /* TODO: Find s, E, policy and write_allocate, then report them here. */
+-    report(b, 0, 0, POLICY_LRU, 1);
++    /*
++     * Associativity. Blocks whose numbers are multiples of 512 = 2^9 all
++     * land in set 0, because a set index is the block number mod 2^s with
++     * s <= 9. Fill set 0 with cap of them, then reload them all and count
++     * the hits. For cap <= E nothing is evicted, no reload allocates and
++     * every reload hits. For cap > E only E of the cap blocks are ever
++     * resident, so hits == cap is impossible: all cap reloads hitting would
++     * take cap simultaneously resident blocks. Hence hits < cap holds
++     * exactly when cap > E, for every replacement policy, and the first
++     * cap that fails is E + 1.
++     */
++    e = 16;
++    for (cap = 1; cap <= 17; cap++) {
++        cache_flush();
++        for (i = 0; i < cap; i++)
++            cache_load(i * STRIDE << b);
++        hits = 0;
++        for (i = 0; i < cap; i++)
++            hits += cache_load(i * STRIDE << b);
++        if (hits < cap) {
++            e = cap - 1;
++            break;
++        }
++    }
++
++    /*
++     * Set index bits. Block 2^k maps to set 2^k mod 2^s, which is set 0
++     * exactly when k >= s. Fill set 0 with e blocks, load block 2^k once,
++     * then reload it and the e fill blocks: with no collision all e+1
++     * blocks are resident and all e+1 reloads hit; with a collision they
++     * share e lines and hits <= e. The first colliding k is s.
++     */
++    s = 9;
++    for (k = 1; k <= 9; k++) {
++        cache_flush();
++        for (i = 0; i < e; i++)
++            cache_load(i * STRIDE << b);
++        cache_load(1u << (b + k));
++        hits = cache_load(1u << (b + k));
++        for (i = 0; i < e; i++)
++            hits += cache_load(i * STRIDE << b);
++        if (hits <= e) {
++            s = k;
++            break;
++        }
++    }
++
++    /* Write allocate: after a store miss, the same address loads and hits
++       exactly when the store brought the block in. */
++    cache_flush();
++    cache_store(0);
++    wa = cache_load(0);
++
++    /*
++     * Replacement policy, e > 1 only. Fill the set, hit block 0 (this
++     * refreshes the LRU order but leaves FIFO untouched), then insert one
++     * more block. LRU evicts block STRIDE, the least recently used line;
++     * FIFO evicts block 0, the line loaded first. A random policy evicts
++     * block STRIDE with probability 1/e, so over many trials the miss rate
++     * of block STRIDE separates the three policies. The cuts sit three
++     * standard deviations from the random mean on either side.
++     */
++    policy = POLICY_LRU;
++    if (e > 1) {
++        trials = 128 * e;
++        misses = 0;
++        for (i = 0; i < trials; i++) {
++            cache_flush();
++            for (j = 0; j < e; j++)
++                cache_load(j * STRIDE << b);
++            cache_load(0);                          /* refresh block 0 */
++            cache_load((uint32_t)e * STRIDE << b);  /* insert, evicting one line */
++            if (!cache_load(STRIDE << b))           /* LRU: gone, FIFO: kept */
++                misses++;
++        }
++        if (misses <= trials / (4 * e))
++            policy = POLICY_FIFO;
++        else if (misses >= trials - trials / (4 * e))
++            policy = POLICY_LRU;
++        else
++            policy = POLICY_RANDOM;
++    }
++
++    printf("solve: b=%d s=%d E=%d policy=%s write_allocate=%d\n",
++           b, s, e,
++           policy == POLICY_LRU ? "LRU" :
++           policy == POLICY_FIFO ? "FIFO" : "RANDOM", wa);
++    report(b, s, e, policy, wa);
+ }
+diff --git a/trans.c b/trans.c
+index 06fa550..79c6929 100644
+--- a/trans.c
++++ b/trans.c
+@@ -22,6 +22,115 @@ int is_transpose(int M, int N, int A[N][M], int B[M][N]);
+ char transpose_submit_desc[] = "Transpose submission";
+ void transpose_submit(int M, int N, int A[N][M], int B[M][N])
+ {
++    /* Loop variables: used as loop counters only. */
++    int i, j, k, r, c, p, q;
++    /* The only other locals: 12 ints. v[0..7] hold one row segment of A. */
++    int v[12];
++
++    if (M == 32 && N == 32) {
++        /* A and B are 256KB apart and rows are 128 bytes, so A[i][j] and
++           B[i][j] share a set. Copy each 8x8 block of A to the same place in
++           B: one line of A is read once and one line of B is written once.
++           The 8 lines of the block in B sit in 8 different sets, so the block
++           is then transposed in place without a miss. 16 misses per block. */
++        for (i = 0; i < N; i += 8) {
++            for (j = 0; j < M; j += 8) {
++                for (k = 0; k < 8; k++) {
++                    for (r = 0; r < 8; r++)
++                        v[r] = A[i + k][j + r];
++                    for (r = 0; r < 8; r++)
++                        B[j + k][i + r] = v[r];
++                }
++                for (k = 0; k < 8; k++) {
++                    for (r = k + 1; r < 8; r++) {
++                        v[8] = B[j + k][i + r];
++                        B[j + k][i + r] = B[j + r][i + k];
++                        B[j + r][i + k] = v[8];
++                    }
++                }
++            }
++        }
++    } else if (M == 64 && N == 64) {
++        /* Rows are 256 bytes, so rows r and r+4 of each matrix share a set
++           and an 8x8 block occupies only 4 sets. */
++        for (i = 0; i < N; i += 8) {
++            for (j = 0; j < M; j += 8) {
++                if (i != j) {
++                    /* A and B use different sets. Of the four 4x4 sub-blocks,
++                       (0,0) and (0,1) share the A rows and (0,0) and (1,0)
++                       share the B rows, so visit (0,0)(1,0)(1,1)(0,1) and
++                       keep 12 values of (0,1) in v while A rows 0..2 are
++                       loaded. Its last row is read again: 17 misses. */
++                    for (k = 0; k < 3; k++) {
++                        for (r = 0; r < 4; r++)
++                            B[j + r][i + k] = A[i + k][j + r];
++                        for (r = 0; r < 4; r++)
++                            v[4 * k + r] = A[i + k][j + 4 + r];
++                    }
++                    for (r = 0; r < 4; r++)
++                        B[j + r][i + 3] = A[i + 3][j + r];
++                    for (k = 4; k < 8; k++)
++                        for (r = 0; r < 4; r++)
++                            B[j + r][i + k] = A[i + k][j + r];
++                    for (k = 4; k < 8; k++)
++                        for (r = 0; r < 4; r++)
++                            B[j + 4 + r][i + k] = A[i + k][j + 4 + r];
++                    for (k = 0; k < 3; k++)
++                        for (r = 0; r < 4; r++)
++                            B[j + 4 + r][i + k] = v[4 * k + r];
++                    for (r = 0; r < 4; r++)
++                        B[j + 4 + r][i + 3] = A[i + 3][j + 4 + r];
++                } else {
++                    /* A and B use the same 4 sets, and so do B rows r and
++                       r+4. Read whole lines of A into v[0..7] and scatter
++                       them so that B sub-block (q,p) holds A sub-block (p,q):
++                       each line of A and B is then touched once or twice.
++                       Transpose the four sub-blocks in place afterwards. */
++                    for (k = 0; k < 4; k++) {
++                        for (r = 0; r < 8; r++)
++                            v[r] = A[i + k][j + r];
++                        for (r = 0; r < 4; r++)
++                            B[j + k][i + r] = v[r];
++                        for (r = 0; r < 4; r++)
++                            v[8 + r] = v[4 + r];
++                        for (r = 0; r < 8; r++)
++                            v[r] = A[i + k + 4][j + r];
++                        for (r = 0; r < 4; r++) {
++                            B[j + k + 4][i + r] = v[8 + r];
++                            B[j + k + 4][i + 4 + r] = v[4 + r];
++                        }
++                        for (r = 0; r < 4; r++)
++                            B[j + k][i + 4 + r] = v[r];
++                    }
++                    for (p = 0; p < 8; p += 4) {
++                        for (q = 0; q < 8; q += 4) {
++                            for (r = 0; r < 4; r++) {
++                                for (c = r + 1; c < 4; c++) {
++                                    v[0] = B[j + p + r][i + q + c];
++                                    B[j + p + r][i + q + c] = B[j + p + c][i + q + r];
++                                    B[j + p + c][i + q + r] = v[0];
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    } else {
++        /* Other sizes (61x67 is graded). Rows are not a multiple of 32 bytes,
++           so blocks cannot be aligned to lines and every 8x8 block loses a
++           line on each side. 8 columns by 23 rows measured the fewest misses. */
++        for (i = 0; i < N; i += 23) {
++            for (j = 0; j < M; j += 8) {
++                for (k = i; k < i + 23 && k < N; k++) {
++                    for (r = 0; r < 8 && j + r < M; r++)
++                        v[r] = A[k][j + r];
++                    for (r = 0; r < 8 && j + r < M; r++)
++                        B[j + r][k] = v[r];
++                }
++            }
++        }
++    }
+ }
+ 
+ /*

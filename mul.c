@@ -22,6 +22,36 @@ int is_mul(int M, int N, int A[N][M], int B[M][N], int C[N][N]);
 char mul_submit_desc[] = "Multiply submission";
 void mul_submit(int M, int N, int A[N][M], int B[M][N], int C[N][N])
 {
+    /* Loop variables only. */
+    int i, j, k, r, c, t;
+    /* The only other locals: 16 ints. */
+    int v[16];
+
+    /* k is the outer loop: the lines of B[k..k+7][j..j+7] are then reused by
+       the row bands i while they are still cached. */
+    for (k = 0; k < M; k += 8) {
+        for (i = 0; i < N; i += 8) {
+            for (j = 0; j < N; j += 8) {
+                /* Add one 8x8x8 piece C[i+r][j+c] += sum_t A[i+r][k+t] * B[k+t][j+c]
+                   to the block, one row r at a time. v[0..7] accumulate the row
+                   over the 8 values of A held in v[8..15]; B is read in place. */
+                for (r = 0; r < 8 && i + r < N; r++) {
+                    for (c = 0; c < 8 && j + c < N; c++)
+                        v[c] = 0;
+                    for (t = 0; t < 8 && k + t < M; t++)
+                        v[8 + t] = A[i + r][k + t];
+                    for (c = 0; c < 8 && j + c < N; c++)
+                        for (t = 0; t < 8 && k + t < M; t++)
+                            v[c] += v[8 + t] * B[k + t][j + c];
+                    /* Add the row to C, which held garbage before the first piece. */
+                    for (c = 0; c < 8 && j + c < N; c++)
+                        v[8 + c] = k == 0 ? 0 : C[i + r][j + c];
+                    for (c = 0; c < 8 && j + c < N; c++)
+                        C[i + r][j + c] = v[c] + v[8 + c];
+                }
+            }
+        }
+    }
 }
 
 /*
